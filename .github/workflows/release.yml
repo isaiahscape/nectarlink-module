@@ -376,6 +376,16 @@ jobs:
             --generate-notes \
             --latest
 
+  telegram-upload:
+    name: Upload Release to Telegram
+    needs: [plan, build]
+    uses: ./.github/workflows/telegram-upload.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+    secrets:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
   notify:
     name: Notify Telegram
     needs: [plan, build]

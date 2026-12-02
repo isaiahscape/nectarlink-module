@@ -34,6 +34,7 @@ await tg("setMyCommands", {
   commands: [
     { command: "build", description: "Trigger module pre-release build" },
     { command: "release", description: "Tag & publish a GitHub release (vX.Y.Z)" },
+    { command: "upload", description: "Send release files to this chat" },
     { command: "status", description: "Check module CI & pre-release status" },
     { command: "upstream", description: "Check thtbee/nectarlink CI & releases" },
     { command: "help", description: "Show bot commands" },

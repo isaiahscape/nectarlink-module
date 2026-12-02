@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Upload Release to Telegram
+
+# Sends a GitHub Release's files to Telegram as documents via the bot.
+# Called by release.yml after a stable release, by the bot's /upload command, or manually.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to upload (empty = latest stable release)
+        type: string
+        required: false
+        default: ""
+      chat_id:
+        description: Telegram chat to send to (empty = TELEGRAM_CHAT_ID secret)
+        type: string
+        required: false
+        default: ""
+      pattern:
+        description: Space-separated glob(s) of release assets to upload
+        type: string
+        required: false
+        default: "*.zip"
+    secrets:
+      TELEGRAM_BOT_TOKEN:
+        required: false
+      TELEGRAM_CHAT_ID:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to upload (empty = latest stable release)
+        required: false
+        default: ""
+      chat_id:
+        description: Telegram chat to send to (empty = TELEGRAM_CHAT_ID secret)
+        required: false
+        default: ""
+      pattern:
+        description: Space-separated glob(s) of release assets to upload (e.g. "*.zip *.apk")
+        required: false
+        default: "*.zip"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegram-upload-${{ inputs.tag || 'latest' }}-${{ inputs.chat_id || 'default' }}
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    name: Send Release Files to Telegram
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      DEFAULT_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      INPUT_TAG: ${{ inputs.tag }}
+      INPUT_CHAT_ID: ${{ inputs.chat_id }}
+      INPUT_PATTERN: ${{ inputs.pattern }}
+    steps:
+      - name: Download release assets
+        id: fetch
+        run: |
+          set -euo pipefail
+          # Missing Telegram config skips the upload instead of failing the release that called this.
+          if [ -z "$BOT_TOKEN" ]; then
+            echo "::warning::TELEGRAM_BOT_TOKEN secret is not set; skipping Telegram upload."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHAT_ID="$(printf '%s' "${INPUT_CHAT_ID:-$DEFAULT_CHAT_ID}" | tr -d '[:space:]')"
+          if ! printf '%s' "$CHAT_ID" | grep -Eq '^(-?[0-9]+|@[A-Za-z0-9_]{5,})$'; then
+            echo "::warning::No valid Telegram chat id (set chat_id or the TELEGRAM_CHAT_ID secret); skipping upload."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAG="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName')"
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json name,url,isPrerelease > "$RUNNER_TEMP/release.json"
+
+          mkdir -p "$RUNNER_TEMP/assets"
+          PATTERN_ARGS=()
+          set -f  # split the pattern list on spaces without expanding the globs locally
+          for p in ${INPUT_PATTERN:-*.zip}; do PATTERN_ARGS+=(--pattern "$p"); done
+          set +f
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/assets" "${PATTERN_ARGS[@]}"
+          # Checksums are used for captions even when not uploaded.
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/sums" --pattern SHA256SUMS.txt 2>/dev/null || true
+          ls -la "$RUNNER_TEMP/assets"
+
+          {
+            echo "tag=$TAG"
+            echo "chat_id=$CHAT_ID"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload files to Telegram
+        if: steps.fetch.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.fetch.outputs.tag }}
+          CHAT_ID: ${{ steps.fetch.outputs.chat_id }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import html
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          # Telegram's cloud Bot API rejects uploads above 50 MB.
+          LIMIT = 50 * 1000 * 1000
+          token = os.environ["BOT_TOKEN"].strip()
+          chat_id = os.environ["CHAT_ID"]
+          tag = os.environ["TAG"]
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          rel = json.loads((temp / "release.json").read_text(encoding="utf-8"))
+          rel_url = rel["url"]
+          kind = "Pre-release" if rel.get("isPrerelease") else "Release"
+
+          sums = {}
+          sums_file = temp / "sums" / "SHA256SUMS.txt"
+          if sums_file.exists():
+              for line in sums_file.read_text(encoding="utf-8").splitlines():
+                  parts = line.split()
+                  if len(parts) == 2:
+                      sums[parts[1].lstrip("*")] = parts[0]
+
+          def api(method, fields, file_path=None):
+              # curl handles the multipart upload; --form-string keeps values literal.
+              cmd = ["curl", "-sS", "--max-time", "300", f"https://api.telegram.org/bot{token}/{method}"]
+              for k, v in fields.items():
+                  cmd += ["--form-string", f"{k}={v}"]
+              if file_path is not None:
+                  cmd += ["-F", f"document=@{file_path}"]
+              out = subprocess.run(cmd, capture_output=True, text=True)
+              try:
+                  res = json.loads(out.stdout or "{}")
+              except json.JSONDecodeError:
+                  res = {}
+              if not res.get("ok"):
+                  sys.stderr.write(f"Telegram {method} failed: {res.get('description') or out.stderr.strip()}\n")
+                  return False
+              return True
+
+          files = sorted(p for p in (temp / "assets").iterdir() if p.is_file())
+          if not files:
+              sys.exit(f"No release assets matched in {tag}.")
+
+          api("sendMessage", {
+              "chat_id": chat_id,
+              "parse_mode": "HTML",
+              "disable_web_page_preview": "true",
+              "text": f"📦 <b>Nectarlink Services {kind} <code>{html.escape(tag)}</code></b>\n"
+                      f"{len(files)} file(s) below · <a href=\"{html.escape(rel_url)}\">GitHub Release</a>",
+          })
+
+          failed = []
+          for f in files:
+              digest = sums.get(f.name) or hashlib.sha256(f.read_bytes()).hexdigest()
+              size_mb = f.stat().st_size / 1_000_000
+              if f.stat().st_size > LIMIT:
+                  dl = f"{rel_url.replace('/releases/tag/', '/releases/download/')}/{f.name}"
+                  ok = api("sendMessage", {
+                      "chat_id": chat_id,
+                      "parse_mode": "HTML",
+                      "disable_web_page_preview": "true",
+                      "text": f"⬇️ <code>{html.escape(f.name)}</code> ({size_mb:.1f} MB) is over Telegram's 50 MB bot limit: "
+                              f"<a href=\"{html.escape(dl)}\">download from GitHub</a>\nSHA-256: <code>{digest}</code>",
+                  })
+              else:
+                  print(f"Uploading {f.name} ({size_mb:.1f} MB)")
+                  ok = api("sendDocument", {
+                      "chat_id": chat_id,
+                      "parse_mode": "HTML",
+                      "caption": f"<code>{html.escape(f.name)}</code> · <code>{html.escape(tag)}</code>\nSHA-256: <code>{digest}</code>",
+                  }, f)
+              if not ok:
+                  failed.append(f.name)
+
+          if failed:
+              sys.exit("Failed to send: " + ", ".join(failed))
+          print(f"Sent {len(files)} file(s) from {tag} to Telegram.")
+          PY

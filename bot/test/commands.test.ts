@@ -10,6 +10,7 @@ import {
   isAuthorizedUser,
   parseBuildArgs,
   parseReleaseTag,
+  parseUploadArgs,
   parseSlashCommand,
 } from "../src/commands.ts";
 
@@ -77,5 +78,17 @@ test("BOT_COMMANDS includes release trigger commands only", () => {
   assert.equal(BOT_COMMANDS.has("release"), true);
   assert.equal(BOT_COMMANDS.has("status"), true);
   assert.equal(BOT_COMMANDS.has("upstream"), true);
+  assert.equal(BOT_COMMANDS.has("upload"), true);
   assert.equal(BOT_COMMANDS.has("other"), false);
+});
+
+test("parseUploadArgs defaults to latest zips and accepts tag/kind in any order", () => {
+  assert.deepEqual(parseUploadArgs([]), { ok: true, tag: null, kind: "zip" });
+  assert.deepEqual(parseUploadArgs(["latest"]), { ok: true, tag: null, kind: "zip" });
+  assert.deepEqual(parseUploadArgs(["0.1.6"]), { ok: true, tag: "v0.1.6", kind: "zip" });
+  assert.deepEqual(parseUploadArgs(["v0.1.6-nightly", "all"]), { ok: true, tag: "v0.1.6-nightly", kind: "all" });
+  assert.deepEqual(parseUploadArgs(["APK", "v0.1.7"]), { ok: true, tag: "v0.1.7", kind: "apk" });
+  assert.equal(parseUploadArgs(["main"]).ok, false);
+  assert.equal(parseUploadArgs(["v0.1.6", "v0.1.7"]).ok, false);
+  assert.equal(parseUploadArgs(["v0.1.6", "zip", "extra"]).ok, false);
 });
