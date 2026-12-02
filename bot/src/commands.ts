@@ -5,6 +5,7 @@ export interface Env {
   SERVICES_REPO: string;
   UPSTREAM_REPO: string;
   WORKFLOW_FILE: string;
+  RELEASE_WORKFLOW_FILE?: string;
   DEFAULT_BRANCH: string;
   TELEGRAM_BOT_TOKEN: string;
   TELEGRAM_WEBHOOK_SECRET: string;
@@ -39,7 +40,7 @@ const CHANNEL_ALIASES: Record<string, WorkflowChannel> = {
 };
 
 const SEMVER_RE = /^v?(\d+\.\d+\.\d+)$/;
-const TAG_RE = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
+const TAG_RE = /^v?(\d+\.\d+\.\d+)$/;
 
 export function escapeHtml(text: string): string {
   return text
@@ -192,11 +193,11 @@ export function buildChannelKeyboard(version?: string | null): InlineKeyboardMar
   };
 }
 
-export function buildReleaseConfirmKeyboard(tag: string): InlineKeyboardMarkup {
+export function buildReleaseConfirmKeyboard(tag: string, sha: string): InlineKeyboardMarkup {
   return {
     inline_keyboard: [
       [
-        { text: `Publish ${tag}`, callback_data: `rel_ok:${tag}` },
+        { text: `Publish ${tag}`, callback_data: `rel_ok:${tag}:${sha}` },
         { text: "Cancel", callback_data: "menu:cancel" },
       ],
     ],
@@ -231,8 +232,8 @@ export function helpMessage(): string {
     "",
     "<b>Commands</b>",
     "• <code>/build</code> — open channel picker for pre-release builds",
-    "• <code>/build &lt;channel&gt; [version]</code> — trigger immediately (<code>all</code>, <code>canary</code>, <code>nightly</code>, <code>stable</code>, <code>canary-and-stable</code>, <code>nightly-and-stable</code>, <code>none</code>)",
-    "• <code>/release &lt;vX.Y.Z&gt;</code> — confirm and push release tag on <code>main</code>",
+    "• <code>/build &lt;channel&gt; [version]</code> — trigger a pre-release immediately (<code>all</code>, <code>canary</code>, <code>nightly</code>, <code>stable</code>, <code>canary-and-stable</code>, <code>nightly-and-stable</code>, <code>none</code>)",
+    "• <code>/release &lt;vX.Y.Z&gt;</code> (or <code>/build stable X.Y.Z</code>) — confirm and run <code>release.yml</code> to publish a stable release from <code>main</code>",
     "• <code>/status</code> — show module CI, pre-release assets, and upstream CI",
     "• <code>/upstream</code> — inspect <code>thtbee/nectarlink</code> CI, Canary, Nightly &amp; Stable",
   ].join("\n");

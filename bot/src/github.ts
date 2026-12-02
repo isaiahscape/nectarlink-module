@@ -155,20 +155,45 @@ export async function previewReleaseTag(env: Env, tag: string): Promise<TagPrevi
   };
 }
 
-export async function createReleaseTag(env: Env, tag: string): Promise<TagPreview> {
-  const preview = await previewReleaseTag(env, tag);
-  if (preview.exists) {
+export function releaseWorkflowFile(env: Env): string {
+  return env.RELEASE_WORKFLOW_FILE?.trim() || "release.yml";
+}
+
+export interface StableReleaseDispatch {
+  tag: string;
+  sha: string;
+  actionsUrl: string;
+  releaseUrl: string;
+}
+
+/**
+ * Dispatches release.yml for a stable vX.Y.Z release. The workflow builds `sha` and creates the
+ * tag itself when it publishes, so the bot never pushes tags (which would also fire the tag trigger).
+ */
+export async function dispatchStableRelease(env: Env, tag: string, sha: string): Promise<StableReleaseDispatch> {
+  if (await ghExists(env, `/repos/${env.MODULE_REPO}/git/ref/tags/${encodeURIComponent(tag)}`)) {
     throw new Error(`Tag ${tag} already exists on ${env.MODULE_REPO}.`);
   }
-  await ghFetch<unknown>(env, `/repos/${env.MODULE_REPO}/git/refs`, {
+  const workflow = releaseWorkflowFile(env);
+  await ghFetch<void>(env, `/repos/${env.MODULE_REPO}/actions/workflows/${workflow}/dispatches`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      ref: `refs/tags/${tag}`,
-      sha: preview.sha,
+      ref: env.DEFAULT_BRANCH,
+      inputs: {
+        tag,
+        target: sha,
+        services_ref: env.DEFAULT_BRANCH,
+        nectarlink_channel: "stable",
+      },
     }),
   });
-  return preview;
+  return {
+    tag,
+    sha,
+    actionsUrl: `https://github.com/${env.MODULE_REPO}/actions/workflows/${workflow}`,
+    releaseUrl: `https://github.com/${env.MODULE_REPO}/releases/tag/${encodeURIComponent(tag)}`,
+  };
 }
 
 async function latestWorkflowRun(env: Env, repo: string, workflow: string, branch?: string): Promise<WorkflowRun | null> {
@@ -189,16 +214,18 @@ function formatRunLine(label: string, run: WorkflowRun | null): string {
 }
 
 export async function getStatusReport(env: Env): Promise<{ html: string; actionsUrl: string; releaseUrl?: string }> {
-  const [modBuild, modLint, modReleases, upCi, upCanary, upReleases] = await Promise.all([
+  const [modBuild, modRelease, modLint, modReleases, upCi, upCanary, upReleases] = await Promise.all([
     latestWorkflowRun(env, env.MODULE_REPO, env.WORKFLOW_FILE),
+    latestWorkflowRun(env, env.MODULE_REPO, releaseWorkflowFile(env)).catch(() => null),
     latestWorkflowRun(env, env.MODULE_REPO, "lint.yml", env.DEFAULT_BRANCH),
-    ghFetch<GitHubRelease[]>(env, `/repos/${env.MODULE_REPO}/releases?per_page=5`).catch(() => [] as GitHubRelease[]),
+    ghFetch<GitHubRelease[]>(env, `/repos/${env.MODULE_REPO}/releases?per_page=10`).catch(() => [] as GitHubRelease[]),
     latestWorkflowRun(env, env.UPSTREAM_REPO, "ci.yml", "main"),
     latestWorkflowRun(env, env.UPSTREAM_REPO, "canary.yml"),
     ghFetch<GitHubRelease[]>(env, `/repos/${env.UPSTREAM_REPO}/releases?per_page=15`).catch(() => [] as GitHubRelease[]),
   ]);
 
   const modPre = modReleases.find((r) => !r.draft && r.prerelease) ?? modReleases[0];
+  const modStable = modReleases.find((r) => !r.draft && !r.prerelease);
   const upCanaryRel = upReleases.find((r) => !r.draft && r.tag_name === "canary");
   const upNightlyRel = upReleases.find((r) => !r.draft && r.prerelease && /^v\d+\.\d+\.\d+-nightly\.\d+$/.test(r.tag_name));
   const upStableRel = upReleases.find((r) => !r.draft && !r.prerelease);
@@ -206,10 +233,14 @@ export async function getStatusReport(env: Env): Promise<{ html: string; actions
   const lines = [
     `<b>${escapeHtml(env.MODULE_REPO)}</b>`,
     formatRunLine("Build", modBuild),
+    formatRunLine("Stable release", modRelease),
     formatRunLine("Lint", modLint),
     modPre
       ? `• <b>Pre-release:</b> <a href="${escapeHtml(modPre.html_url)}">${escapeHtml(modPre.tag_name)}</a> (${modPre.assets.length} assets)`
       : "• <b>Pre-release:</b> none",
+    modStable
+      ? `• <b>Stable:</b> <a href="${escapeHtml(modStable.html_url)}">${escapeHtml(modStable.tag_name)}</a> (${modStable.assets.length} assets)`
+      : "• <b>Stable:</b> none",
     "",
     `<b>${escapeHtml(env.UPSTREAM_REPO)}</b>`,
     formatRunLine("CI (main)", upCi),

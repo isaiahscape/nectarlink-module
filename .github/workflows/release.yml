@@ -1,0 +1,434 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Stable Release
+
+on:
+  push:
+    # Only plain semver tags (v1.2.3) cut a stable release; v1.2.3-nightly etc. are ignored.
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag (vX.Y.Z). Created on the selected branch's HEAD if it does not exist.
+        required: true
+      target:
+        description: Commit SHA to tag when the tag does not exist yet (default the selected branch's HEAD)
+        required: false
+        default: ""
+      services_ref:
+        description: Git ref for isaiahscape/nectarlink-services
+        required: false
+        default: "main"
+      nectarlink_channel:
+        description: thtbee/nectarlink APK channel(s) to bundle
+        type: choice
+        options:
+          - stable
+          - stable-and-none
+          - none
+        required: false
+        default: "stable"
+      version_code:
+        description: Override module versionCode (optional)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: stable-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Resolve Stable Release Plan
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      tag_exists: ${{ steps.plan.outputs.tag_exists }}
+      module_ref: ${{ steps.plan.outputs.module_ref }}
+      version: ${{ steps.plan.outputs.version }}
+      version_code: ${{ steps.plan.outputs.version_code }}
+      channels: ${{ steps.plan.outputs.channels }}
+      services_ref: ${{ steps.plan.outputs.services_ref }}
+      upstream_state_json: ${{ steps.plan.outputs.upstream_state_json }}
+      release_notes: ${{ steps.plan.outputs.release_notes }}
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@v7
+
+      - name: Resolve tag, version & upstream stable state
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_TARGET: ${{ github.event.inputs.target }}
+          INPUT_SERVICES_REF: ${{ github.event.inputs.services_ref }}
+          INPUT_CHANNEL: ${{ github.event.inputs.nectarlink_channel }}
+          INPUT_VERSION_CODE: ${{ github.event.inputs.version_code }}
+          RUN_NUMBER: ${{ github.run_number }}
+          MODULE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
+            case "$TAG" in v*) ;; *) TAG="v$TAG" ;; esac
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Stable release tag must look like vX.Y.Z (got '$TAG')" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+
+          # Build the tagged commit when the tag exists; otherwise the requested target commit
+          # (or the commit this run was started on). The tag is created on it when the release is published.
+          MODULE_REF="$MODULE_SHA"
+          TAG_EXISTS="false"
+          TARGET="$(printf '%s' "${INPUT_TARGET:-}" | tr -d '[:space:]')"
+          if TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha' 2>/dev/null)" && [ -n "$TAG_SHA" ]; then
+            MODULE_REF="$TAG_SHA"
+            TAG_EXISTS="true"
+            if [ -n "$TARGET" ] && [ "$TARGET" != "$TAG_SHA" ]; then
+              echo "Tag $TAG already points at $TAG_SHA, not the requested target $TARGET." >&2
+              exit 1
+            fi
+          elif [ -n "$TARGET" ]; then
+            if ! printf '%s' "$TARGET" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "target must be a full 40-character commit SHA (got '$TARGET')" >&2
+              exit 1
+            fi
+            gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET}" --jq '.sha' >/dev/null
+            MODULE_REF="$TARGET"
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; stable releases are not overwritten." >&2
+            echo "Delete it first if you really want to rebuild it." >&2
+            exit 1
+          fi
+
+          # versionCode must not go backwards relative to the pre-release builds from build.yml.
+          PROP_CODE="$(grep -E '^versionCode=' module.prop | cut -d= -f2-)"
+          PRE_CODE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/runs?per_page=1" \
+            --jq '.workflow_runs[0].run_number // 0' 2>/dev/null || echo 0)"
+          CODE="$INPUT_VERSION_CODE"
+          if [ -z "$CODE" ]; then
+            CODE="${PROP_CODE:-1}"
+            for c in "$PRE_CODE" "$RUN_NUMBER"; do
+              if [ "$c" -gt "$CODE" ] 2>/dev/null; then CODE="$c"; fi
+            done
+          fi
+          if ! printf '%s' "$CODE" | grep -Eq '^[0-9]+$'; then
+            echo "versionCode must be a positive integer (got '$CODE')" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            CHANNEL="stable"
+          else
+            CHANNEL="${INPUT_CHANNEL:-stable}"
+          fi
+          case "$CHANNEL" in
+            stable)          CHANNELS="stable" ;;
+            stable-and-none) CHANNELS="stable none" ;;
+            none)            CHANNELS="none" ;;
+            *)
+              echo "Unsupported nectarlink_channel: $CHANNEL" >&2
+              exit 1
+              ;;
+          esac
+
+          SERVICES_REF="${INPUT_SERVICES_REF:-main}"
+          SERVICES_SHA="$(gh api "repos/isaiahscape/nectarlink-services/commits/${SERVICES_REF}" --jq '.sha')"
+
+          STABLE_TAG=""
+          if printf '%s' "$CHANNELS" | grep -qw stable; then
+            STABLE_TAG="$(gh api "repos/thtbee/nectarlink/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+            if [ -z "$STABLE_TAG" ]; then
+              echo "thtbee/nectarlink has no stable release to bundle; use nectarlink_channel=none." >&2
+              exit 1
+            fi
+          fi
+
+          STATE="$(python3 -c '
+          import json, sys
+          print(json.dumps({
+              "stable_tag": sys.argv[1],
+              "services_sha": sys.argv[2],
+              "module_sha": sys.argv[3],
+          }, sort_keys=True))
+          ' "$STABLE_TAG" "$SERVICES_SHA" "${MODULE_REF:0:7}")"
+
+          NOTES="$(python3 - "$TAG" "$STABLE_TAG" "$SERVICES_SHA" "$MODULE_REF" "$CHANNELS" <<'PY'
+          import sys
+
+          tag, stable_tag, services_sha, module_sha, channels = sys.argv[1:6]
+          lines = [
+              f"Stable **Nectarlink Services** root module `{tag}` for Magisk, KernelSU, and APatch/FolkPatch.",
+              "",
+              "| Bundle | Contents |",
+              "|---|---|",
+          ]
+          for ch in channels.split():
+              if ch == "stable":
+                  lines.append(f"| `nectarlink-services-{tag}-stable.zip` | Services + signed `thtbee/nectarlink` `{stable_tag}` client APK |")
+              else:
+                  lines.append(f"| `nectarlink-services-{tag}.zip` | Services only (install the Nectarlink app yourself) |")
+          lines += [
+              "",
+              f"- **Nectarlink Services:** `isaiahscape/nectarlink-services` @ `{services_sha[:7]}`",
+              f"- **Nectarlink Module:** `isaiahscape/nectarlink-module` @ `{module_sha[:7]}`",
+              "- Verify downloads against `SHA256SUMS.txt`.",
+          ]
+          print("\n".join(lines))
+          PY
+          )"
+
+          {
+            echo "tag=$TAG"
+            echo "tag_exists=$TAG_EXISTS"
+            echo "module_ref=$MODULE_REF"
+            echo "version=$VER"
+            echo "version_code=$CODE"
+            echo "channels=$CHANNELS"
+            echo "services_ref=$SERVICES_SHA"
+            echo "upstream_state_json=$STATE"
+            echo "release_notes<<EOF_NOTES"
+            echo "$NOTES"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Stable release plan"
+            echo "- Tag: \`$TAG\` (versionCode \`$CODE\`, module \`${MODULE_REF:0:7}\`, tag exists: $TAG_EXISTS)"
+            echo "- Channels: \`$CHANNELS\`"
+            echo "- Upstream stable: \`${STABLE_TAG:-n/a}\`"
+            echo "- Services: \`${SERVICES_SHA:0:7}\` (\`$SERVICES_REF\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build & Publish Stable Release
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.module_ref }}
+
+      - name: Checkout nectarlink-services
+        uses: actions/checkout@v7
+        with:
+          repository: isaiahscape/nectarlink-services
+          ref: ${{ needs.plan.outputs.services_ref }}
+          path: src/nectarlink-services
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: "16111833"
+          packages: "platforms;android-37.0 build-tools;37.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+
+      - name: Prepare signing keystore
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          # Stable releases must ship the release-signed Services APK, never a debug-signed fallback.
+          if [ -z "$KEYSTORE" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "ANDROID_KEYSTORE and ANDROID_KEYSTORE_PASSWORD secrets are required for stable releases." >&2
+            exit 1
+          fi
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+          {
+            echo "NECTARLINK_SERVICES_KEYSTORE=$RUNNER_TEMP/release.jks"
+            echo "NECTARLINK_SERVICES_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "NECTARLINK_SERVICES_KEY_ALIAS=${KEY_ALIAS:-nectarlink}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build Nectarlink Services APK
+        working-directory: src/nectarlink-services
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest :service:lintDebug :service:assembleRelease \
+            -Pservices.version="$VERSION" \
+            -Pservices.versionCode="$VERSION_CODE"
+
+      - name: Fetch upstream stable APK and build flashable module zip(s)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+          CHANNELS: ${{ needs.plan.outputs.channels }}
+          STATE_JSON: ${{ needs.plan.outputs.upstream_state_json }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          SVC_SRC="src/nectarlink-services/service/build/outputs/apk/release/service-release.apk"
+          SVC_DEST="system/system_ext/priv-app/NectarlinkServices/NectarlinkServices.apk"
+          APP_DEST="system/product/app/Nectarlink/Nectarlink.apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          FETCH="src/nectarlink-services/aosp/fetch-client-apk.sh"
+          chmod +x "$FETCH"
+
+          if [ ! -f "$SVC_SRC" ] || [ "$(stat -c%s "$SVC_SRC")" -lt 1024 ]; then
+            echo "Built NectarlinkServices APK is missing or too small" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs "$SVC_SRC"
+          cp "$SVC_SRC" "$SVC_DEST"
+          cp "$SVC_SRC" out/NectarlinkServices.apk
+
+          sed -i "s/^version=.*/version=${TAG}/" module.prop
+          sed -i "s/^versionCode=.*/versionCode=${VERSION_CODE}/" module.prop
+
+          chmod +x action.sh customize.sh post-fs-data.sh service.sh uninstall.sh META-INF/com/google/android/update-binary
+
+          for ch in $CHANNELS; do
+            if [ "$ch" = "none" ]; then
+              rm -f "$APP_DEST"
+              ZIP_NAME="nectarlink-services-${TAG}.zip"
+            else
+              CLIENT_DIR="out/client-${ch}"
+              sh "$FETCH" --channel "$ch" --dest "$CLIENT_DIR"
+              APP_SRC="${CLIENT_DIR}/Nectarlink.apk"
+              if [ ! -f "$APP_SRC" ] || [ "$(stat -c%s "$APP_SRC")" -lt 1024 ]; then
+                echo "Fetched Nectarlink (${ch}) APK is missing or too small" >&2
+                exit 1
+              fi
+              "$APKSIGNER" verify --print-certs "$APP_SRC"
+              cp "$APP_SRC" "$APP_DEST"
+              cp "$APP_SRC" "out/Nectarlink-${ch}.apk"
+              ZIP_NAME="nectarlink-services-${TAG}-${ch}.zip"
+            fi
+
+            rm -f "out/$ZIP_NAME"
+            zip -r9 "out/$ZIP_NAME" . \
+              -x ".git/*" ".git" ".github/*" ".github" "src/*" "src" "out/*" "out" "bot/*" "bot" ".gitignore" ".gitattributes"
+
+            unzip -l "out/$ZIP_NAME" | grep -E "^\s+[0-9]+.*\smodule\.prop$"
+            unzip -l "out/$ZIP_NAME" | grep "NectarlinkServices.apk"
+            if [ "$ch" != "none" ]; then
+              unzip -l "out/$ZIP_NAME" | grep "Nectarlink.apk"
+            fi
+          done
+
+          (cd out && rm -f SHA256SUMS.txt && sha256sum *.zip *.apk > SHA256SUMS.txt)
+          printf '%s\n' "$STATE_JSON" > out/upstream-state.json
+          cat out/SHA256SUMS.txt
+
+      - name: Clean up signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: nectarlink-module-${{ needs.plan.outputs.tag }}
+          path: |
+            out/*.zip
+            out/*.apk
+            out/SHA256SUMS.txt
+            out/upstream-state.json
+          retention-days: 90
+
+      - name: Create stable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          NOTES: ${{ needs.plan.outputs.release_notes }}
+          TAG_EXISTS: ${{ needs.plan.outputs.tag_exists }}
+          MODULE_REF: ${{ needs.plan.outputs.module_ref }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/release_notes.md"
+          if [ "$TAG_EXISTS" = "true" ]; then
+            TARGET_ARGS=(--verify-tag)
+          else
+            # Manual run for a tag that does not exist yet: create it on the commit this run built.
+            TARGET_ARGS=(--target "$MODULE_REF")
+          fi
+          gh release create "$TAG" out/*.zip out/*.apk out/SHA256SUMS.txt out/upstream-state.json \
+            "${TARGET_ARGS[@]}" \
+            --title "Nectarlink Services Root Module $TAG" \
+            --notes-file "$RUNNER_TEMP/release_notes.md" \
+            --generate-notes \
+            --latest
+
+  notify:
+    name: Notify Telegram
+    needs: [plan, build]
+    if: always() && needs.plan.result != 'skipped'
+    runs-on: ubuntu-latest
+    env:
+      BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      PLAN_RESULT: ${{ needs.plan.result }}
+      BUILD_RESULT: ${{ needs.build.result }}
+      TAG: ${{ needs.plan.outputs.tag || github.event.inputs.tag || github.ref_name }}
+      CHANNELS: ${{ needs.plan.outputs.channels }}
+    steps:
+      - name: Send Telegram completion message
+        if: env.BOT_TOKEN != '' && env.CHAT_ID != ''
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          plan = os.environ["PLAN_RESULT"]
+          build = os.environ["BUILD_RESULT"]
+          result = build if plan == "success" else plan
+          ok = result == "success"
+          icon = "✅" if ok else "❌"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          server = os.environ["GITHUB_SERVER_URL"]
+          run_url = f"{server}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          tag = os.environ["TAG"]
+
+          lines = [
+              f"{icon} <b>Stable Release: {result}</b>",
+              f"• <b>Tag:</b> <code>{tag}</code>",
+          ]
+          if os.environ["CHANNELS"]:
+              lines.append(f"• <b>Channels:</b> <code>{os.environ['CHANNELS']}</code>")
+          lines.append(f"• <a href=\"{run_url}\">Workflow Run</a>")
+          if ok:
+              lines.append(f"• <a href=\"{server}/{repo}/releases/tag/{tag}\">Release {tag}</a>")
+
+          payload = json.dumps({
+              "chat_id": os.environ["CHAT_ID"].strip(),
+              "text": "\n".join(lines),
+              "parse_mode": "HTML",
+              "disable_web_page_preview": True,
+          }).encode("utf-8")
+          bot_token = os.environ["BOT_TOKEN"].strip()
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{bot_token}/sendMessage",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print("Telegram notify status:", resp.status)
+          PY

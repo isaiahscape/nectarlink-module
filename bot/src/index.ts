@@ -17,11 +17,12 @@ import {
 } from "./commands.ts";
 import type { Env, WorkflowChannel } from "./commands.ts";
 import {
-  createReleaseTag,
   dispatchModuleBuild,
+  dispatchStableRelease,
   getStatusReport,
   getUpstreamReport,
   previewReleaseTag,
+  releaseWorkflowFile,
 } from "./github.ts";
 import { callTelegram, editHtml, sendHtml } from "./telegram.ts";
 
@@ -47,6 +48,31 @@ interface TelegramUpdate {
   message?: TelegramMessage;
   channel_post?: TelegramMessage;
   callback_query?: TelegramCallbackQuery;
+}
+
+async function sendReleaseConfirm(env: Env, chatId: number, tag: string): Promise<void> {
+  const preview = await previewReleaseTag(env, tag);
+  if (preview.exists) {
+    await sendHtml(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `⚠️ Tag <code>${escapeHtml(preview.tag)}</code> already exists on <code>${escapeHtml(env.MODULE_REPO)}</code>.`,
+    );
+    return;
+  }
+  await sendHtml(
+    env.TELEGRAM_BOT_TOKEN,
+    chatId,
+    [
+      `<b>Confirm Stable Release</b>`,
+      `• <b>Tag:</b> <code>${escapeHtml(preview.tag)}</code>`,
+      `• <b>Target commit:</b> <code>${escapeHtml(preview.sha.slice(0, 7))}</code> (${escapeHtml(preview.commitMessage)})`,
+      `• <b>Bundles:</b> Services + <code>thtbee/nectarlink</code> stable APK`,
+      "",
+      `Publishing runs <code>${escapeHtml(releaseWorkflowFile(env))}</code>, which builds this commit, creates the tag, and publishes a public GitHub Release.`,
+    ].join("\n"),
+    buildReleaseConfirmKeyboard(preview.tag, preview.sha),
+  );
 }
 
 async function handleMessage(env: Env, msg: TelegramMessage, isChannelPost: boolean): Promise<void> {
@@ -83,6 +109,11 @@ async function handleMessage(env: Env, msg: TelegramMessage, isChannelPost: bool
         await sendHtml(env.TELEGRAM_BOT_TOKEN, msg.chat.id, escapeHtml(res.error));
         return;
       }
+      if (res.channel === "stable" && res.version) {
+        // `/build stable X.Y.Z` is a stable release request: same confirmation flow as /release.
+        await sendReleaseConfirm(env, msg.chat.id, `v${res.version}`);
+        return;
+      }
       const dispatched = await dispatchModuleBuild(env, res.channel, res.version);
       await sendHtml(
         env.TELEGRAM_BOT_TOKEN,
@@ -107,27 +138,7 @@ async function handleMessage(env: Env, msg: TelegramMessage, isChannelPost: bool
         await sendHtml(env.TELEGRAM_BOT_TOKEN, msg.chat.id, escapeHtml(parsedTag.error));
         return;
       }
-      const preview = await previewReleaseTag(env, parsedTag.tag);
-      if (preview.exists) {
-        await sendHtml(
-          env.TELEGRAM_BOT_TOKEN,
-          msg.chat.id,
-          `⚠️ Tag <code>${escapeHtml(preview.tag)}</code> already exists on <code>${escapeHtml(env.MODULE_REPO)}</code>.`,
-        );
-        return;
-      }
-      await sendHtml(
-        env.TELEGRAM_BOT_TOKEN,
-        msg.chat.id,
-        [
-          `<b>Confirm GitHub Release Tag</b>`,
-          `• <b>Tag:</b> <code>${escapeHtml(preview.tag)}</code>`,
-          `• <b>Target commit:</b> <code>${escapeHtml(preview.sha.slice(0, 7))}</code> (${escapeHtml(preview.commitMessage)})`,
-          "",
-          "Pushing this tag triggers <code>build.yml</code> and creates a public GitHub Release.",
-        ].join("\n"),
-        buildReleaseConfirmKeyboard(preview.tag),
-      );
+      await sendReleaseConfirm(env, msg.chat.id, parsedTag.tag);
       return;
     }
 
@@ -240,21 +251,28 @@ async function handleCallback(env: Env, cb: TelegramCallbackQuery): Promise<void
   }
 
   if (data.startsWith("rel_ok:")) {
-    const tag = data.slice("rel_ok:".length);
-    const created = await createReleaseTag(env, tag);
+    const [, rawTag = "", sha = ""] = data.split(":");
+    const parsedTag = parseReleaseTag([rawTag]);
+    if (!parsedTag.ok || !/^[0-9a-f]{40}$/.test(sha)) {
+      await editHtml(
+        env.TELEGRAM_BOT_TOKEN,
+        chatId,
+        messageId,
+        "This confirmation is outdated. Run <code>/release vX.Y.Z</code> again.",
+      );
+      return;
+    }
+    const dispatched = await dispatchStableRelease(env, parsedTag.tag, sha);
     await editHtml(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
       messageId,
       [
-        `🏷️ <b>Created release tag <code>${escapeHtml(created.tag)}</code></b>`,
-        `• <b>Commit:</b> <code>${escapeHtml(created.sha.slice(0, 7))}</code> (${escapeHtml(created.commitMessage)})`,
-        `• <code>build.yml</code> is now building the GitHub Release.`,
+        `🚀 <b>Dispatched Stable Release <code>${escapeHtml(dispatched.tag)}</code></b>`,
+        `• <b>Commit:</b> <code>${escapeHtml(dispatched.sha.slice(0, 7))}</code>`,
+        `• <code>${escapeHtml(releaseWorkflowFile(env))}</code> is building it and will create the tag and GitHub Release.`,
       ].join("\n"),
-      buildStatusKeyboard(
-        `https://github.com/${env.MODULE_REPO}/actions/workflows/${env.WORKFLOW_FILE}`,
-        `https://github.com/${env.MODULE_REPO}/releases/tag/${encodeURIComponent(created.tag)}`,
-      ),
+      buildStatusKeyboard(dispatched.actionsUrl, dispatched.releaseUrl),
     );
   }
 }
