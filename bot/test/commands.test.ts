@@ -44,7 +44,9 @@ test("parseBuildArgs accepts channel aliases and optional semver", () => {
 
 test("parseReleaseTag normalizes leading v and rejects invalid tags", () => {
   assert.deepEqual(parseReleaseTag(["0.1.6"]), { ok: true, tag: "v0.1.6" });
-  assert.deepEqual(parseReleaseTag(["v0.1.6-rc.1"]), { ok: true, tag: "v0.1.6-rc.1" });
+  assert.deepEqual(parseReleaseTag(["v0.1.6"]), { ok: true, tag: "v0.1.6" });
+  assert.equal(parseReleaseTag(["v0.1.6-rc.1"]).ok, false);
+  assert.equal(parseReleaseTag(["v0.1.6-nightly"]).ok, false);
   assert.equal(parseReleaseTag([]).ok, false);
   assert.equal(parseReleaseTag(["main"]).ok, false);
 });

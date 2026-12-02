@@ -6,8 +6,8 @@ Cloudflare Worker webhook that lets authorized Telegram users dispatch `Build Fl
 
 - `/build` — opens an inline keyboard to pick the bundled `thtbee/nectarlink` APK channel (`all`, `canary-and-stable`, `nightly-and-stable`, `canary`, `nightly`, `stable`, or `none`)
 - `/build <channel> [version]` — immediately triggers `build.yml` (for example `/build canary 0.1.6`)
-- `/release <vX.Y.Z>` — previews the target `main` commit and asks for inline confirmation before creating tag `vX.Y.Z` (which runs `build.yml` to publish a GitHub Release)
-- `/status` — shows `Build Flashable Module`, `Lint`, current pre-release, and `thtbee/nectarlink` CI/releases
+- `/release <vX.Y.Z>` (or `/build stable X.Y.Z`) — previews the target `main` commit and asks for inline confirmation, then dispatches `release.yml`, which builds that commit, creates tag `vX.Y.Z`, and publishes a stable GitHub Release
+- `/status` — shows `Build Flashable Module`, `Stable Release`, `Lint`, current pre-release and stable release, and `thtbee/nectarlink` CI/releases
 - `/upstream` — shows `thtbee/nectarlink` CI, Canary, Nightly, and Stable releases
 
 ## Deploy to Cloudflare Workers
