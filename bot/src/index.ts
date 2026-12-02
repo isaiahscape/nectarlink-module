@@ -14,11 +14,14 @@ import {
   parseBuildArgs,
   parseReleaseTag,
   parseSlashCommand,
+  parseUploadArgs,
+  UPLOAD_PATTERNS,
 } from "./commands.ts";
 import type { Env, WorkflowChannel } from "./commands.ts";
 import {
   dispatchModuleBuild,
   dispatchStableRelease,
+  dispatchTelegramUpload,
   getStatusReport,
   getUpstreamReport,
   previewReleaseTag,
@@ -139,6 +142,32 @@ async function handleMessage(env: Env, msg: TelegramMessage, isChannelPost: bool
         return;
       }
       await sendReleaseConfirm(env, msg.chat.id, parsedTag.tag);
+      return;
+    }
+
+    case "upload": {
+      const res = parseUploadArgs(parsed.args);
+      if (!res.ok) {
+        await sendHtml(env.TELEGRAM_BOT_TOKEN, msg.chat.id, escapeHtml(res.error));
+        return;
+      }
+      let dispatched;
+      try {
+        dispatched = await dispatchTelegramUpload(env, res.tag, UPLOAD_PATTERNS[res.kind], msg.chat.id);
+      } catch (err) {
+        await sendHtml(env.TELEGRAM_BOT_TOKEN, msg.chat.id, `⚠️ ${escapeHtml(err instanceof Error ? err.message : String(err))}`);
+        return;
+      }
+      await sendHtml(
+        env.TELEGRAM_BOT_TOKEN,
+        msg.chat.id,
+        [
+          `📤 <b>Uploading <code>${escapeHtml(dispatched.tag)}</code> to this chat</b>`,
+          `• <b>Files:</b> <code>${escapeHtml(UPLOAD_PATTERNS[res.kind])}</code>`,
+          "• They arrive in a minute or two; files over 50 MB are sent as GitHub links.",
+        ].join("\n"),
+        buildStatusKeyboard(dispatched.actionsUrl, dispatched.releaseUrl),
+      );
       return;
     }
 

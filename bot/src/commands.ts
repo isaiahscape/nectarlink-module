@@ -6,6 +6,7 @@ export interface Env {
   UPSTREAM_REPO: string;
   WORKFLOW_FILE: string;
   RELEASE_WORKFLOW_FILE?: string;
+  UPLOAD_WORKFLOW_FILE?: string;
   DEFAULT_BRANCH: string;
   TELEGRAM_BOT_TOKEN: string;
   TELEGRAM_WEBHOOK_SECRET: string;
@@ -93,6 +94,7 @@ export const BOT_COMMANDS: ReadonlySet<string> = new Set([
   "release",
   "status",
   "upstream",
+  "upload",
 ]);
 
 export interface ParsedCommand {
@@ -147,6 +149,46 @@ export function parseReleaseTag(args: string[]): ReleaseTagResult {
     return { ok: false, error: `Invalid release tag "${args[0]}". Expected vX.Y.Z (e.g. v0.1.6).` };
   }
   return { ok: true, tag: `v${m[1]}` };
+}
+
+export const UPLOAD_PATTERNS = {
+  zip: "*.zip",
+  apk: "*.apk",
+  all: "*.zip *.apk",
+} as const;
+
+export type UploadKind = keyof typeof UPLOAD_PATTERNS;
+
+export type UploadParseResult =
+  | { ok: true; tag: string | null; kind: UploadKind }
+  | { ok: false; error: string };
+
+const UPLOAD_USAGE =
+  "Usage: /upload [vX.Y.Z | vX.Y.Z-nightly] [zip|apk|all] (defaults: latest stable release, zip files)";
+const RELEASE_REF_RE = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)$/;
+
+/** `/upload [tag] [zip|apk|all]`, in either order; tag defaults to the latest stable release. */
+export function parseUploadArgs(args: string[]): UploadParseResult {
+  if (args.length > 2) return { ok: false, error: UPLOAD_USAGE };
+  let tag: string | null = null;
+  let kind: UploadKind = "zip";
+  let sawKind = false;
+  for (const raw of args) {
+    const arg = raw.trim();
+    const lower = arg.toLowerCase();
+    if (!sawKind && lower in UPLOAD_PATTERNS) {
+      kind = lower as UploadKind;
+      sawKind = true;
+      continue;
+    }
+    if (lower === "latest" && tag === null) continue;
+    const m = RELEASE_REF_RE.exec(arg);
+    if (!m || tag !== null) {
+      return { ok: false, error: `Invalid argument "${arg}". ${UPLOAD_USAGE}` };
+    }
+    tag = `v${m[1]}`;
+  }
+  return { ok: true, tag, kind };
 }
 
 export interface InlineButton {
@@ -234,6 +276,7 @@ export function helpMessage(): string {
     "• <code>/build</code> — open channel picker for pre-release builds",
     "• <code>/build &lt;channel&gt; [version]</code> — trigger a pre-release immediately (<code>all</code>, <code>canary</code>, <code>nightly</code>, <code>stable</code>, <code>canary-and-stable</code>, <code>nightly-and-stable</code>, <code>none</code>)",
     "• <code>/release &lt;vX.Y.Z&gt;</code> (or <code>/build stable X.Y.Z</code>) — confirm and run <code>release.yml</code> to publish a stable release from <code>main</code>",
+    "• <code>/upload [tag] [zip|apk|all]</code> — send a release's files to this chat (default: latest stable, zips)",
     "• <code>/status</code> — show module CI, pre-release assets, and upstream CI",
     "• <code>/upstream</code> — inspect <code>thtbee/nectarlink</code> CI, Canary, Nightly &amp; Stable",
   ].join("\n");

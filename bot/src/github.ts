@@ -155,6 +155,51 @@ export async function previewReleaseTag(env: Env, tag: string): Promise<TagPrevi
   };
 }
 
+export function uploadWorkflowFile(env: Env): string {
+  return env.UPLOAD_WORKFLOW_FILE?.trim() || "telegram-upload.yml";
+}
+
+export interface UploadDispatch {
+  tag: string;
+  releaseUrl: string;
+  actionsUrl: string;
+}
+
+/**
+ * Dispatches telegram-upload.yml, which downloads the release's files on a runner and sends them
+ * to `chatId` (files over Telegram's 50 MB bot limit are sent as GitHub links instead).
+ */
+export async function dispatchTelegramUpload(
+  env: Env,
+  tag: string | null,
+  pattern: string,
+  chatId: number,
+): Promise<UploadDispatch> {
+  const release = await ghFetch<GitHubRelease>(
+    env,
+    tag
+      ? `/repos/${env.MODULE_REPO}/releases/tags/${encodeURIComponent(tag)}`
+      : `/repos/${env.MODULE_REPO}/releases/latest`,
+  ).catch(() => null);
+  if (!release) {
+    throw new Error(tag ? `No GitHub Release ${tag} on ${env.MODULE_REPO}.` : `${env.MODULE_REPO} has no stable release yet.`);
+  }
+  const workflow = uploadWorkflowFile(env);
+  await ghFetch<void>(env, `/repos/${env.MODULE_REPO}/actions/workflows/${workflow}/dispatches`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ref: env.DEFAULT_BRANCH,
+      inputs: { tag: release.tag_name, chat_id: String(chatId), pattern },
+    }),
+  });
+  return {
+    tag: release.tag_name,
+    releaseUrl: release.html_url,
+    actionsUrl: `https://github.com/${env.MODULE_REPO}/actions/workflows/${workflow}`,
+  };
+}
+
 export function releaseWorkflowFile(env: Env): string {
   return env.RELEASE_WORKFLOW_FILE?.trim() || "release.yml";
 }
